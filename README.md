@@ -2,7 +2,9 @@
 
 ## 准备工作
 
-确保电脑已经安装 Python，并且在 PowerShell 中运行下面的命令能显示版本号：
+只使用 Windows 原生版时无需安装任何软件，Windows 10/11 自带的 Windows PowerShell 5.1 即可运行。
+
+如果要使用后面的 Python 版，请确保电脑已经安装 Python，并且在 PowerShell 中运行下面的命令能显示版本号：
 
 ```powershell
 python --version
@@ -45,6 +47,35 @@ python .\uestc_srun_cli.py login -u "你的学号@dx"
 
 ## 一键启动
 
+### Windows 原生版（无需 Python）
+
+直接双击：
+
+```text
+connect.cmd
+```
+
+它只使用 Windows 自带的 PowerShell，不需要安装 Python 或第三方模块。脚本会自动选择校园网网卡、绕过系统代理并读取同目录的 `.env`：已在线时直接结束，未在线时自动登录，失败时保留窗口显示原因。
+
+也可以在 PowerShell 中作为纯命令行工具使用：
+
+```powershell
+.\uestc-srun.ps1 connect
+.\uestc-srun.ps1 status
+.\uestc-srun.ps1 login
+.\uestc-srun.ps1 logout
+```
+
+如果自动选择了错误的地址，可显式指定校园网 IPv4：
+
+```powershell
+.\uestc-srun.ps1 connect -Ip 10.x.x.x
+```
+
+PowerShell 执行策略阻止直接运行 `.ps1` 时，可使用 `connect.cmd`；它只为本次进程临时放行本地脚本。
+
+### Python 版
+
 直接双击：
 
 ```text
@@ -64,3 +95,5 @@ login.cmd
 uestc_srun_cli.py
 .env
 ```
+
+原生 Windows 版则需保持 `connect.cmd`、`uestc-srun.ps1` 和 `.env` 位于同一文件夹。
