@@ -1,1 +1,27 @@
+# Local credentials and environment overrides (keep the shared example)
 .env
+.env.*
+!.env.example
+
+# Background monitor state, lock files and rotating logs
+/.runtime/
+
+# Python bytecode, virtual environments and test caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# OS metadata and editor temporary files
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+*.swo
+*~
+
+校园网命令行登录分析.md

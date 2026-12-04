@@ -28,6 +28,8 @@ param(
 
     [string]$Ip,
 
+    [string]$BindIp,
+
     [string]$Server = "http://10.253.0.235",
 
     [ValidatePattern("^[0-9]+$")]
@@ -77,7 +79,7 @@ function Read-LocalConfig {
             continue
         }
         $key = $line.Substring(0, $separator).Trim()
-        if ($key -notin @("SRUN_USERNAME", "SRUN_PASSWORD")) {
+        if ($key -notin @("SRUN_USERNAME", "SRUN_PASSWORD", "SRUN_IP", "SRUN_BIND_IP")) {
             continue
         }
         $value = $line.Substring($separator + 1).Trim()
@@ -325,7 +327,11 @@ function Find-CampusAddress {
     }
 
     if ($candidates.Count -eq 0) {
-        throw "无法检测本机校园网 IPv4，请使用 -Ip 手动指定"
+        throw "无法检测本地出口 IPv4，请使用 -BindIp 指定电脑本地地址"
+    }
+
+    if ($routeAddress -and $candidates.ContainsKey($routeAddress.ToString())) {
+        return $routeAddress
     }
 
     $serverBytes = $ServerAddress.GetAddressBytes()
@@ -391,7 +397,7 @@ function Invoke-PortalRequest {
         $body = $reader.ReadToEnd().Trim().TrimEnd(';')
     }
     catch [System.Net.WebException] {
-        throw "连接校园网门户失败（绑定 IP $($script:BindEndPoint.Address)）：$($_.Exception.Message)"
+        throw "连接校园网门户失败：$($_.Exception.Message)；请检查路由器 WAN 连接及到门户的路由，必要时使用 -BindIp 指定电脑本地地址。"
     }
     finally {
         if ($reader) { $reader.Dispose() }
@@ -440,6 +446,40 @@ function Test-Online {
         }
     }
     return [bool]$online
+}
+
+function ConvertTo-ValidIPv4 {
+    param([string]$Value)
+    $address = $null
+    if ($Value -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
+        -not [System.Net.IPAddress]::TryParse($Value, [ref]$address) -or
+        $address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        throw "无效的 IPv4 地址：$Value"
+    }
+    $bytes = $address.GetAddressBytes()
+    if ($bytes[0] -eq 127 -or $bytes[0] -ge 224 -or $Value -eq '0.0.0.0' -or
+        ($bytes[0] -eq 169 -and $bytes[1] -eq 254)) {
+        throw "无效的 IPv4 地址：$Value"
+    }
+    return $address.ToString()
+}
+
+function Find-PortalAddress {
+    foreach ($endpoint in @('/cgi-bin/rad_user_info', '/cgi-bin/get_challenge')) {
+        $parameters = @()
+        if ($endpoint -eq '/cgi-bin/get_challenge') {
+            $parameters = @(@('username', ''), @('ip', ''))
+        }
+        $data = Invoke-PortalRequest $endpoint $parameters
+        foreach ($name in @('client_ip', 'online_ip')) {
+            $property = $data.PSObject.Properties[$name]
+            if ($property -and $property.Value) {
+                try { return ConvertTo-ValidIPv4 ([string]$property.Value) }
+                catch { continue }
+            }
+        }
+    }
+    throw '门户未返回有效的认证 IPv4；请用 -Ip 或 SRUN_IP 指定路由器 WAN 口的校园网地址（直连时为电脑校园网地址）'
 }
 
 function Invoke-Login {
@@ -599,18 +639,18 @@ function Invoke-Main {
         throw "无法解析门户地址：$($serverUri.Host)"
     }
 
-    if ($Ip) {
-        $campusAddress = $null
-        if (-not [System.Net.IPAddress]::TryParse($Ip, [ref]$campusAddress) -or $campusAddress.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
-            throw "无效的 IPv4 地址：$Ip"
-        }
+    if (-not $Ip) { $Ip = $env:SRUN_IP }
+    if (-not $Ip -and $config.ContainsKey('SRUN_IP')) { $Ip = $config['SRUN_IP'] }
+    if (-not $BindIp) { $BindIp = $env:SRUN_BIND_IP }
+    if (-not $BindIp -and $config.ContainsKey('SRUN_BIND_IP')) { $BindIp = $config['SRUN_BIND_IP'] }
+    $script:BindEndPoint = $null
+    if ($BindIp) {
+        $localAddress = [System.Net.IPAddress]::Parse((ConvertTo-ValidIPv4 $BindIp))
     }
-    else {
-        $campusAddress = Find-CampusAddress $serverAddresses[0]
-        Write-Host "自动选择校园网 IP：$campusAddress"
-    }
-    $script:CampusIp = $campusAddress.ToString()
-    $script:BindEndPoint = New-Object System.Net.IPEndPoint($campusAddress, 0)
+    else { $localAddress = Find-CampusAddress $serverAddresses[0] }
+    $script:BindEndPoint = New-Object System.Net.IPEndPoint($localAddress, 0)
+    $script:CampusIp = if ($Ip) { ConvertTo-ValidIPv4 $Ip } else { Find-PortalAddress }
+    Write-Host "校园网认证 IP：$($script:CampusIp)（本地出口：$localAddress）"
 
     if ($Action -eq "status") {
         if (Test-Online) { return 0 }

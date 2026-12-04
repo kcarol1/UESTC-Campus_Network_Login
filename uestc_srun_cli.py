@@ -53,7 +53,7 @@ class SRunError(RuntimeError):
 
 
 def load_local_env() -> None:
-    """Load only the two supported credentials from a sibling .env file."""
+    """Load supported credentials and network overrides from a sibling .env."""
     env_path = Path(__file__).resolve().with_name(".env")
     try:
         lines = env_path.read_text(encoding="utf-8-sig").splitlines()
@@ -62,7 +62,7 @@ def load_local_env() -> None:
     except OSError as exc:
         raise SRunError(f"无法读取配置文件 {env_path}：{exc}") from exc
 
-    allowed = {"SRUN_USERNAME", "SRUN_PASSWORD"}
+    allowed = {"SRUN_USERNAME", "SRUN_PASSWORD", "SRUN_IP", "SRUN_BIND_IP"}
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -204,6 +204,7 @@ def make_login_params(
 
 def _candidate_local_ips(server_host: str) -> list[str]:
     found: set[str] = set()
+    route_ip = None
     try:
         for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             found.add(item[4][0])
@@ -211,10 +212,10 @@ def _candidate_local_ips(server_host: str) -> list[str]:
         pass
 
     try:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        probe.connect((server_host, 80))
-        found.add(probe.getsockname()[0])
-        probe.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((server_host, 80))
+            route_ip = probe.getsockname()[0]
+            found.add(route_ip)
     except OSError:
         pass
 
@@ -238,7 +239,7 @@ def _candidate_local_ips(server_host: str) -> list[str]:
     except ValueError:
         server_addr = None
 
-    def score(value: str) -> tuple[int, int]:
+    def score(value: str) -> tuple[int, int, int]:
         addr = ipaddress.ip_address(value)
         same_ten = int(
             server_addr is not None
@@ -249,7 +250,7 @@ def _candidate_local_ips(server_host: str) -> list[str]:
         if server_addr is not None:
             xor = int(addr) ^ int(server_addr)
             common = 32 if xor == 0 else 32 - xor.bit_length()
-        return (same_ten, common)
+        return (int(value == route_ip), same_ten, common)
 
     return sorted(candidates, key=score, reverse=True)
 
@@ -352,6 +353,32 @@ def get_challenge(client: PortalClient, username: str, ip: str) -> str:
     return str(token)
 
 
+def validate_ipv4(value: str) -> str:
+    try:
+        addr = ipaddress.IPv4Address(value)
+        if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_reserved or addr.is_link_local:
+            raise ValueError(value)
+        return str(addr)
+    except ValueError as exc:
+        raise SRunError(f"无效的 IPv4 地址：{value}") from exc
+
+
+def discover_campus_ip(client: PortalClient) -> str:
+    # Do not send the LAN address: behind NAT only the portal knows the WAN IP.
+    for endpoint, params in (
+        ("/cgi-bin/rad_user_info", []),
+        ("/cgi-bin/get_challenge", [("username", ""), ("ip", "")]),
+    ):
+        data = client.get_jsonp(endpoint, params)
+        for key in ("client_ip", "online_ip"):
+            if data.get(key):
+                try:
+                    return validate_ipv4(str(data[key]))
+                except SRunError:
+                    continue
+    raise SRunError("门户未返回有效的认证 IPv4；请用 --ip 或 SRUN_IP 指定路由器 WAN 口的校园网地址（直连时为电脑校园网地址）")
+
+
 def do_status(client: PortalClient, ip: str) -> int:
     data = client.get_jsonp("/cgi-bin/rad_user_info", [("ip", ip)])
     if data.get("error") == "ok":
@@ -411,8 +438,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ac-id", default=DEFAULT_AC_ID, help="接入控制器 ID")
     parser.add_argument(
         "--ip",
-        help="要认证且用于绑定请求的本机校园网 IPv4；省略时尝试自动检测",
+        default=os.environ.get("SRUN_IP"),
+        help="校园网认证 IPv4（路由器 WAN 地址）；默认由门户检测",
     )
+    parser.add_argument("--bind-ip", default=os.environ.get("SRUN_BIND_IP"),
+                        help="可选：绑定电脑本地 IPv4；默认自动选择本地出口")
     parser.add_argument("--timeout", type=float, default=8.0, help="请求超时秒数")
     return parser
 
@@ -420,27 +450,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     load_local_env()
     args = build_parser().parse_args()
-    parsed_server = urlsplit(
-        args.server if "://" in args.server else "http://" + args.server
-    )
-    server_host = parsed_server.hostname or "10.253.0.235"
-
-    ip = args.ip
-    if not ip:
-        candidates = _candidate_local_ips(server_host)
-        if not candidates:
-            raise SRunError(
-                "无法可靠检测校园网 IPv4，请用 --ip 指定（Linux 可用 `ip -4 addr` 查看）"
-            )
-        ip = candidates[0]
-        print(f"自动选择校园网 IP：{ip}")
-
-    try:
-        ipaddress.ip_address(ip)
-    except ValueError as exc:
-        raise SRunError(f"无效的 IPv4 地址：{ip}") from exc
-
-    client = PortalClient(args.server, ip, args.timeout)
+    bind_ip = validate_ipv4(args.bind_ip) if args.bind_ip else ""
+    client = PortalClient(args.server, bind_ip, args.timeout)
+    if not bind_ip:
+        candidates = _candidate_local_ips(client.host)
+        bind_ip = candidates[0] if candidates else ""
+        client.bind_ip = bind_ip
+    ip = validate_ipv4(args.ip) if args.ip else discover_campus_ip(client)
+    print(f"校园网认证 IP：{ip}（本地出口：{bind_ip or '系统路由'}）")
 
     if args.action == "status":
         return do_status(client, ip)
